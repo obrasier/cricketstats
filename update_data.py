@@ -10,12 +10,10 @@ from datetime import datetime, timedelta
 import re
 import os
 
-from teams import team_lookup, format_lookup, format_length
+from teams import team_lookup, format_lookup, format_length, ambiguous_teams
 
 cache_dir = os.getenv("STATSGURU_CACHE")
 apify_token = os.getenv("APIFY_TOKEN")
-page = 1
-pos = 1
 headings = [
     [
         "player",
@@ -76,7 +74,13 @@ headings = [
 
 get_idx = {"batting": 0, "bowling": 1, "team": 2}
 
-prev_data = None
+# Columns that identify an innings uniquely. Used to avoid appending rows we
+# already have when re-scraping pages.
+key_columns = {
+    "batting": ["player_id", "innings", "match_id"],
+    "bowling": ["player_id", "innings", "match_id"],
+    "team": ["team", "innings", "match_id"],
+}
 
 
 def extract_player_team(player_raw):
@@ -87,8 +91,7 @@ def extract_player_team(player_raw):
     return player, team
 
 
-def bowling_data(values, prev_data):
-    global pos
+def bowling_data(values):
     if len(values) == 11:
         (
             player_raw,
@@ -129,10 +132,8 @@ def bowling_data(values, prev_data):
 
     opposition = team_lookup(opp_raw[2:])
     start_date = parser.parse(start_date)
-    if not prev_data or prev_data != (innings, opposition, ground, start_date):
-        pos = 1
-    else:
-        pos += 1
+    # pos is filled in by assign_positions once all rows are loaded
+    pos = None
     page_values = [
         player,
         team,
@@ -152,8 +153,7 @@ def bowling_data(values, prev_data):
     return page_values
 
 
-def batting_data(values, prev_data):
-    global pos
+def batting_data(values):
     (
         player_raw,
         runs_txt,
@@ -186,12 +186,8 @@ def batting_data(values, prev_data):
 
     opposition = team_lookup(opp_raw[2:])
     start_date = parser.parse(start_date)
-
-    if not prev_data or prev_data != (inns, opposition, ground, start_date):
-        pos = 1
-    else:
-        pos += 1
-    # print(prev_data, (inns, opposition, ground, start_date))
+    # pos is filled in by assign_positions once all rows are loaded
+    pos = None
     page_values = [
         player,
         team,
@@ -273,23 +269,16 @@ def team_data(values):
     return page_values
 
 
-def get_data(values, activity, prev_data, f):
+def get_data(values, activity, f):
     if activity == "batting":
-        page_values = batting_data(values, prev_data)
+        page_values = batting_data(values)
     elif activity == "bowling":
-        page_values = bowling_data(values, prev_data)
+        page_values = bowling_data(values)
     elif activity == "team":
         page_values = team_data(values)
 
     skipped = False
-    idx = get_idx[activity]
-    inns, opposition, ground, start_date = (
-        values[-4],
-        values[-3],
-        values[-2],
-        values[-1],
-    )
-    start_date = parser.parse(start_date)
+    start_date = parser.parse(values[-1])
     if "test" in f:
         offset_date = datetime.today() - timedelta(days=5)
     else:
@@ -298,9 +287,7 @@ def get_data(values, activity, prev_data, f):
         page_values = []
         skipped = True
 
-    opposition = team_lookup(opposition[2:])
-    prev_data = (inns, opposition, ground, start_date)
-    return page_values, prev_data, skipped
+    return page_values, skipped
 
 
 def is_nan(val):
@@ -309,37 +296,62 @@ def is_nan(val):
     return val != val
 
 
-# For numeric-looking values, convert both sides to the same type to
-# avoid formatting issues.
-def values_equal(a, b):
-    if type(a) is float or type(b) is float:
-        return str(float(a)) == str(float(b))
-    elif type(a) is int or type(b) is int:
-        return int(a) == int(b)
-    else:
-        return str(a) == str(b)
+def row_key(values, activity, columns):
+    return tuple(str(values[columns.index(c)]) for c in key_columns[activity])
 
 
-def rows_equal(a, b):
-    for i, j in zip(a, b):
-        if not is_nan(i) and not values_equal(i, j):
-            return False
-    return True
+def assign_positions(df):
+    # Batting order / bowling order within each innings, in the order Cricinfo
+    # lists them. Computed over the whole frame so it doesn't depend on where
+    # page boundaries fall. Group by team too, as innings is blank when a team
+    # did not bat (TDNB).
+    df["pos"] = (
+        df.groupby(["match_id", "team", "innings"], sort=False, dropna=False).cumcount()
+        + 1
+    )
+    return df
+
+
+def resolve_ambiguous_teams(df):
+    # Some player team codes are shared by two teams (e.g. CAM for Cambodia
+    # and Cameroon). The other side's rows in the same match have this team
+    # as their opposition, so use that when we can.
+    rows = df["team"].isin(ambiguous_teams)
+    if not rows.any():
+        return df
+    oppositions = df.groupby("match_id")["opposition"].agg(set)
+
+    def resolve(row):
+        candidates = oppositions.get(row["match_id"], set()) - {row["opposition"]}
+        return candidates.pop() if len(candidates) == 1 else row["team"]
+
+    df.loc[rows, "team"] = df.loc[rows].apply(resolve, axis=1)
+    return df
+
+
+def normalise(df, activity, data_types):
+    before = len(df)
+    df = df.drop_duplicates(subset=key_columns[activity], keep="first")
+    df = df.reset_index(drop=True)
+    if len(df) != before:
+        print(f"Dropped {before - len(df)} duplicate rows")
+    if activity != "team":
+        df = resolve_ambiguous_teams(df)
+        df = assign_positions(df)
+    return df.astype(data_types)
 
 
 def id_from_link(link):
-    return re.search("(\d+).html", link.attributes["href"]).group(1)
+    return re.search(r"(\d+)\.html", link.attributes["href"]).group(1)
 
 
 def match_link(row, html):
     mouseover = row.css_first("td.padDD a").attributes["onmouseover"]
-    engine_dd_id = re.search("engine-dd\d+", mouseover).group(0)
+    engine_dd_id = re.search(r"engine-dd\d+", mouseover).group(0)
     return html.css_first(f"#{engine_dd_id} a[href*='/match/']")
 
 
-def parse_page(df, html, activity, f, last_row, can_append, data_types):
-    global prev_data
-    idx = get_idx[activity]
+def parse_page(html, activity, f):
     format_str = f"{f}_{activity}"
     skip_cache = False
     for table in html.css("table.engineTable"):
@@ -348,7 +360,6 @@ def parse_page(df, html, activity, f, last_row, can_append, data_types):
             # results caption
             rows = table.css("tr.data1")
             parsed_rows = []
-            page_values = []
             page_size = 0
             for row in rows:
                 values = [i.text() for i in row.css("td")]
@@ -357,7 +368,7 @@ def parse_page(df, html, activity, f, last_row, can_append, data_types):
                 # at a table with no results. We've queried too many tables, so just return
                 # False
                 if values[0] == "No records available to match this query":
-                    return False, df, can_append, 0, True
+                    return False, [], 0, True
                 # filter out all the empty string values
                 values = [x for x in values if x != ""]
                 values = [x if x != "-" else np.nan for x in values]
@@ -366,9 +377,7 @@ def parse_page(df, html, activity, f, last_row, can_append, data_types):
                     print(values)
                     continue
 
-                row_values, prev_data, skipped = get_data(
-                    values, activity, prev_data, f
-                )
+                row_values, skipped = get_data(values, activity, f)
                 page_size = page_size + 1
 
                 if skipped:
@@ -382,21 +391,9 @@ def parse_page(df, html, activity, f, last_row, can_append, data_types):
                     parsed_rows.append(row_values)
 
             key_pos = -2 if activity == "team" else -3
-            for row_values in sorted(parsed_rows, key=lambda x: x[key_pos]):
-                if last_row is not None and rows_equal(row_values, last_row):
-                    can_append = True
-                    page_values = []
-                    print("appending now.")
-                else:
-                    page_values.append(row_values)
-
-            if can_append:
-                page_df = pd.DataFrame(columns=headings[idx], data=page_values)
-                page_df = page_df.astype(data_types)
-                df = pd.concat([df, page_df], ignore_index=True)
+            parsed_rows = sorted(parsed_rows, key=lambda x: x[key_pos])
             # Return true to say that this page was parsed correctly
-            print(df)
-            return True, df, can_append, page_size, skip_cache
+            return True, parsed_rows, page_size, skip_cache
 
 
 def scrape_pages():
@@ -437,20 +434,24 @@ def scrape_pages():
         for f in format_lookup.keys():
             print(f"Starting format {f}")
             print(f"starting {activity}")
-            idx = get_idx[activity]
+            columns = headings[get_idx[activity]]
 
             if os.path.exists(f"data/{f}_{activity}.pkl"):
-                df = pd.read_pickle(f"data/{f}_{activity}.pkl")
-                page_num = (len(df) // 200) - 1
-                last_row = df.iloc[-1].to_dict().values()
-                can_append = False
+                df = normalise(
+                    pd.read_pickle(f"data/{f}_{activity}.pkl"), activity, data_types
+                )
+                # Re-scrape the last couple of pages, which may have been
+                # partial. Rows we already have are skipped by key, so overlap
+                # is harmless even if Cricinfo's ordering has shifted.
+                page_num = max(1, (len(df) // 200) - 1)
             else:
-                df = pd.DataFrame(columns=headings[idx])
+                df = pd.DataFrame(columns=columns).astype(data_types)
                 page_num = 1
-                last_row = None
-                can_append = True
 
-            df = df.astype(data_types)
+            seen = set(
+                df[key_columns[activity]].astype(str).itertuples(index=False, name=None)
+            )
+            new_rows = []
             more_results = True
             while more_results:
                 print(f"Scraping page {page_num}")
@@ -458,9 +459,17 @@ def scrape_pages():
                 try:
                     html = getpage(page_num, f, activity)
 
-                    more_results, df, can_append, page_size, skip_cache = parse_page(
-                        df, html, activity, f, last_row, can_append, data_types
+                    more_results, rows, page_size, skip_cache = parse_page(
+                        html, activity, f
                     )
+                    added = 0
+                    for row in rows:
+                        key = row_key(row, activity, columns)
+                        if key not in seen:
+                            seen.add(key)
+                            new_rows.append(row)
+                            added += 1
+                    print(f"{added} new rows ({len(rows)} on page)")
 
                     # Always remove the last page visited as it may not be complete.
                     if cache_dir is not None and os.path.exists(
@@ -472,10 +481,10 @@ def scrape_pages():
                     page_num += 1
                 except TypeError as e:
                     remove_path = cache_path(page_num, f, activity)
-                    print(f"Bad cache entry found, removing: {remove_path}")
-                    print()
-
-                    os.remove(remove_path)
+                    if cache_dir is not None and os.path.exists(remove_path):
+                        print(f"Bad cache entry found, removing: {remove_path}")
+                        print()
+                        os.remove(remove_path)
                     raise e
                 except KeyError as e:
                     print(
@@ -485,6 +494,15 @@ def scrape_pages():
 
                     more_results = False
 
+            if new_rows:
+                df = pd.concat(
+                    [
+                        df,
+                        pd.DataFrame(columns=columns, data=new_rows).astype(data_types),
+                    ],
+                    ignore_index=True,
+                )
+            df = normalise(df, activity, data_types)
             df.to_pickle(f"data/{f}_{activity}.pkl")
             df.to_csv(f"data/{f}_{activity}.csv")
     print("All done!")
@@ -499,28 +517,19 @@ def getpage(page_num, f, activity):
     format_id = format_lookup[f]
     url = f"https://stats.espncricinfo.com/ci/engine/stats/index.html?class={format_id};filter=advanced;orderby=start;page={page_num};size=200;template=results;type={activity};view=innings"
 
-    try:
-        print(url)
+    print(url)
 
-        if cache_dir is not None and os.path.exists(cache_path(page_num, f, activity)):
-            print(f"From cache: {cache_path(page_num, f, activity)}")
-            with open(cache_path(page_num, f, activity)) as c:
-                webpage = c.read()
-                from_cache = True
-        else:
-            # put a sleep in there so we don't hammer the cricinfo site too much
-            time.sleep(15)
-            webpage = fetch_body(url)
-    except requests.exceptions.RequestException as e:
-        print(f"This error occured: {e}")
-        if e.response is not None:
-            print(f"Status: {e.response.status_code}")
-            print(f"Body: {e.response.text}")
-        print()
-        print("Sleeping and trying again in 5 seconds...")
-        time.sleep(5)
-        webpage = requests.get(url).text
-        pass
+    if cache_dir is not None and os.path.exists(cache_path(page_num, f, activity)):
+        print(f"From cache: {cache_path(page_num, f, activity)}")
+        with open(cache_path(page_num, f, activity)) as c:
+            webpage = c.read()
+            from_cache = True
+    else:
+        # put a sleep in there so we don't hammer the cricinfo site too much
+        time.sleep(15)
+        # fetch_body only returns valid results pages, so we never cache an
+        # error page.
+        webpage = fetch_body(url)
 
     if cache_dir is not None and not from_cache:
         with open(cache_path(page_num, f, activity), "w") as c:
@@ -530,36 +539,104 @@ def getpage(page_num, f, activity):
     return html
 
 
+class FetchError(Exception):
+    pass
+
+
+# apify/cheerio-scraper
+APIFY_ACTOR = "YrQuEkowkNCLdk4j2"
+
+
+APIFY_API = "https://api.apify.com/v2"
+# How long a single Apify run may take. The UNBLOCKER proxy can be slow, and
+# the run-sync endpoints give up after 300 seconds, so we start the run
+# asynchronously and poll it instead.
+APIFY_RUN_TIMEOUT = 900
+
+
+def apify_request(method, path, **kwargs):
+    params = {"token": apify_token, **kwargs.pop("params", {})}
+    resp = requests.request(
+        method, f"{APIFY_API}{path}", params=params, timeout=90, **kwargs
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def fetch_via_apify(url):
+    run_input = {
+        "startUrls": [{"url": url}],
+        "pageFunction": "async function pageFunction(context) { return { body: context.body }; }",
+        # Cricinfo blocks the default datacenter proxies with a 403.
+        "proxyConfiguration": {
+            "useApifyProxy": True,
+            "apifyProxyGroups": ["UNBLOCKER"],
+        },
+        "ignoreSslErrors": True,
+        # The UNBLOCKER proxy can take longer than the default
+        # 60 seconds to return a page, so give each request more time. Three
+        # attempts at 180 seconds each fit inside APIFY_RUN_TIMEOUT.
+        "pageLoadTimeoutSecs": 180,
+        "maxRequestRetries": 2,
+    }
+    run = apify_request(
+        "POST",
+        f"/acts/{APIFY_ACTOR}/runs",
+        params={"timeout": APIFY_RUN_TIMEOUT, "waitForFinish": 60},
+        json=run_input,
+    )["data"]
+
+    # waitForFinish returns early (after at most 60 seconds) if the run is
+    # still going, so keep polling until it reaches a terminal state.
+    while run["status"] in ("READY", "RUNNING", "TIMING-OUT", "ABORTING"):
+        run = apify_request(
+            "GET", f"/actor-runs/{run['id']}", params={"waitForFinish": 60}
+        )["data"]
+
+    if run["status"] != "SUCCEEDED":
+        raise FetchError(f"Apify run {run['id']} finished with status {run['status']}")
+
+    items = apify_request(
+        "GET",
+        f"/datasets/{run['defaultDatasetId']}/items",
+        params={"clean": "true", "format": "json"},
+    )
+    if not items or not items[0].get("body"):
+        raise FetchError("Apify returned no page body (request was probably blocked)")
+    return items[0]["body"]
+
+
+def is_results_page(body):
+    # Every stats results page, including an empty one, has this caption.
+    # Anything else is a block page, maintenance page, etc.
+    return "Innings by innings list" in body
+
+
 def fetch_body(url, max_retries=5):
     for attempt in range(max_retries):
-        if apify_token:
-            defaults = {
-                "pageFunction": "async function pageFunction(context) { return { body: context.body }; }",
-                "timeout": 100,
-            }
-            run = requests.post(
-                f"https://api.apify.com/v2/acts/YrQuEkowkNCLdk4j2/run-sync?token={apify_token}&timeout=60&outputRecordKey=body",
-                json={**defaults, "startUrls": [{"url": url}]},
-                timeout=120,
-            )
-            run.raise_for_status()
+        try:
+            if apify_token:
+                body = fetch_via_apify(url)
+            else:
+                resp = requests.get(url, timeout=30)
+                resp.raise_for_status()
+                body = resp.text
 
-            dataset = requests.get(
-                f"https://api.apify.com/v2/acts/YrQuEkowkNCLdk4j2/runs/last/dataset/items?actorTaskId=YrQuEkowkNCLdk4j2&token={apify_token}",
-                timeout=60,
-            ).json()
-
-            body = dataset[0]["body"]
-        else:
-            body = requests.get(url, timeout=10).text
-
-        if body.strip() != "This Page is under maintenance":
-            return body
+            if is_results_page(body):
+                return body
+            print(f"Unexpected page content: {body.strip()[:200]!r}")
+        except (requests.exceptions.RequestException, FetchError) as e:
+            print(f"This error occurred: {e}")
+            if getattr(e, "response", None) is not None:
+                print(f"Status: {e.response.status_code}")
+                print(f"Body: {e.response.text[:500]}")
 
         if attempt < max_retries - 1:
-            time.sleep(5)
+            delay = 5 * (attempt + 1)
+            print(f"Retrying in {delay} seconds...")
+            time.sleep(delay)
 
-    return body
+    raise FetchError(f"Failed to fetch {url} after {max_retries} attempts")
 
 
 if cache_dir is not None and not os.path.exists(cache_dir):

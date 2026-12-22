@@ -42,7 +42,7 @@ teams = {
     "Sri Lanka": ["sl", "s lanka", "sri"],
     "Zimbabwe": ["zim"],
     "Bangladesh": ["ban", "bd", "bdesh"],
-    "ICC World XI": ["icc", "world"],
+    "ICC World XI": ["icc", "world", "world-xi"],
     "Ireland": ["ire"],
     "Afghanistan": ["afg"],
     "East Africa": ["eaf"],
@@ -62,7 +62,7 @@ teams = {
     "Africa XI": ["afr"],
     "Bahrain": ["bhr"],
     "Saudi Arabia": ["ksa", "saudi"],
-    "Maldives": ["mal", "mald", "mdv"],
+    "Maldives": ["mald", "mdv"],
     "Kuwait": ["kuw"],
     "Qatar": ["qat"],
     "Philippines": ["phi"],
@@ -81,14 +81,14 @@ teams = {
     "Botswana": ["bot"],
     "Italy": ["ita"],
     "Jersey": ["jer", "jey"],
-    "Guernsey": ["gue", "gun"],
+    "Guernsey": ["gue", "gun", "ggy"],
     "Norway": ["nor"],
     "Denmark": ["den", "denmk", "dnk"],
     "Thailand": ["thai", "thi", "tha"],
     "Malaysia": ["mal", "mas"],
     "Samoa": ["samwn", "sam"],
     "Finland": ["fin"],
-    "Singapore": ["sgp", "spore"],
+    "Singapore": ["sgp", "spore", "sin"],
     "Cayman Islands": ["caym", "cayman is", "cay", "cayman", "caywm"],
     "Romania": ["rom", "rou"],
     "Austria": ["aut"],
@@ -116,7 +116,6 @@ teams = {
     "Tanzania": ["tan", "tzn"],
     "Mali": ["mli"],
     "France": ["fra", "fran"],
-    "Singapor": ["sin"],
     "South Korea": ["kor", "sk", "skor"],
     "China": ["chn"],
     "Young England": ["ye", "y. eng"],
@@ -129,38 +128,47 @@ teams = {
     "Sweden": ["swe"],
     "Greece": ["grc"],
     "Eswatini": ["esw", "swa", "swz", "swaziland"],
-    "Cameroon": ["cam", "cmr"],
+    "Cameroon": ["cmr"],
     "Estonia": ["est"],
     "Cyprus": ["cyp"],
     "Seychelles": ["sey"],
     "Switzerland": ["sui"],
     "Bahamas": ["bhm"],
-    "Saudia Arabia": ["ksa"],
     "Gambia": ["gam", "gambi", "gmb"],
     "Israel": ["isr"],
     "Croatia": ["crt", "cro"],
     "Barbados": ["brb"],
     "Slovenia": ["svn"],
     "Cook Islands": ["cok"],
-    "World XI": ["world-xi"],
     "St Helena": ["sthel"],
     "Cambodia": ["cam"],
     "Mongolia": ["mng"],
     "Cote D'Ivoire": ["ivory coast", "civ"],
     "Suriname": ["sur"],
     "Falkland Islands": ["falk", "falkland isl"],
-    "Turks and Caicos Islands": ["t & c island", "tcl"],
+    "Turks and Caicos Islands": ["t & c island", "tcl", "turks and c."],
     "Timor-Leste": ["tls"],
     "Zambia": ["zam", "zmb"],
     "Uzbekistan": ["uzb"],
 }
 
+# Player codes that Cricinfo uses for more than one team. team_lookup
+# returns the first team listed here; update_data.py corrects it using the
+# other team in the match.
+ambiguous_codes = {
+    "cam": ["Cambodia", "Cameroon"],
+    # Cricinfo gives both Brazil and Turks and Caicos players an empty code.
+    "": ["Brazil", "Turks and Caicos Islands"],
+}
+ambiguous_teams = {team for teams in ambiguous_codes.values() for team in teams}
+
 teams_inverted = {}
 
 for team, keys in teams.items():
-    teams_inverted[team.lower()] = team
-
-    for key in keys:
+    for key in [team.lower()] + keys:
+        existing = teams_inverted.get(key)
+        if existing is not None and existing != team:
+            raise ValueError(f"{key!r} maps to both {existing} and {team}")
         teams_inverted[key] = team
 
 
