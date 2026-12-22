@@ -9,11 +9,16 @@ import pickle
 from datetime import datetime, timedelta
 import re
 import os
+import atexit
+import sys
 
 from teams import team_lookup, format_lookup, format_length, ambiguous_teams
 
 cache_dir = os.getenv("STATSGURU_CACHE")
 apify_token = os.getenv("APIFY_TOKEN")
+# Set USE_FIREFOX=1 to fetch pages by driving a local Firefox (needs
+# `pip install selenium`). Takes priority over APIFY_TOKEN.
+use_firefox = os.getenv("USE_FIREFOX", "") not in ("", "0")
 headings = [
     [
         "player",
@@ -606,6 +611,64 @@ def fetch_via_apify(url):
     return items[0]["body"]
 
 
+firefox_driver = None
+
+
+def get_firefox():
+    global firefox_driver
+    if firefox_driver is None:
+        try:
+            from selenium import webdriver
+        except ImportError:
+            raise SystemExit(
+                "USE_FIREFOX is set but selenium is not installed: "
+                "pip install selenium"
+            )
+        # Selenium finds the installed Firefox and downloads a matching
+        # geckodriver itself.
+        firefox_driver = webdriver.Firefox()
+        firefox_driver.set_page_load_timeout(120)
+        atexit.register(firefox_driver.quit)
+    return firefox_driver
+
+
+def load_in_firefox(driver, url, wait):
+    from selenium.common.exceptions import WebDriverException
+
+    try:
+        driver.get(url)
+    except WebDriverException as e:
+        raise FetchError(f"Firefox failed to load the page: {e.msg}")
+    # get() returns once the page has loaded, but give it a little longer in
+    # case the results arrive after a redirect.
+    deadline = time.time() + wait
+    body = driver.page_source
+    while not is_results_page(body) and time.time() < deadline:
+        time.sleep(2)
+        body = driver.page_source
+    return body
+
+
+def fetch_via_firefox(url, wait=30):
+    driver = get_firefox()
+    body = load_in_firefox(driver, url, wait)
+
+    # If Cricinfo blocks the page, hand over to the person running the
+    # scrape: they can sort it out in the Firefox window, then we retry the
+    # same page in the same browser session.
+    while not is_results_page(body) and sys.stdin.isatty():
+        print()
+        print(f"Firefox didn't get a results page for {url}")
+        answer = input(
+            "Fix it in the Firefox window, then press Enter to retry "
+            "(or type 'skip' to use the normal retries): "
+        )
+        if answer.strip().lower() == "skip":
+            break
+        body = load_in_firefox(driver, url, wait)
+    return body
+
+
 def is_results_page(body):
     # Every stats results page, including an empty one, has this caption.
     # Anything else is a block page, maintenance page, etc.
@@ -615,7 +678,9 @@ def is_results_page(body):
 def fetch_body(url, max_retries=5):
     for attempt in range(max_retries):
         try:
-            if apify_token:
+            if use_firefox:
+                body = fetch_via_firefox(url)
+            elif apify_token:
                 body = fetch_via_apify(url)
             else:
                 resp = requests.get(url, timeout=30)
