@@ -145,7 +145,7 @@ teams = {
     "Mongolia": ["mng"],
     "Cote D'Ivoire": ["ivory coast", "civ"],
     "Suriname": ["sur"],
-    "Falkland Islands": ["falk", "falkland isl"],
+    "Falkland Islands": ["falk", "falkland isl", "falkland"],
     "Turks and Caicos Islands": ["t & c island", "tcl", "turks and c."],
     "Timor-Leste": ["tls"],
     "Zambia": ["zam", "zmb"],
